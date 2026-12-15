@@ -123,6 +123,7 @@ class BleObdTransport implements ObdTransport {
     _device = device;
 
     await device.connect(
+      license: License.free,
       timeout: const Duration(seconds: 12),
       autoConnect: false,
     );
