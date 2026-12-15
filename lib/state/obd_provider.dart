@@ -15,6 +15,7 @@ import '../obd/models/obd_pid.dart';
 import '../obd/models/vehicle_info.dart';
 import '../obd/protocol/elm327_controller.dart';
 import '../obd/protocol/obd_pid_registry.dart';
+import '../obd/protocol/uds_module_profiles.dart';
 import '../obd/services/vin_decoder_service.dart';
 import '../obd/transport/ble_transport.dart';
 import '../obd/transport/classic_bt_transport.dart';
@@ -94,9 +95,15 @@ class ObdProvider extends ChangeNotifier {
   bool _pollingPaused = false;
   int _pollCycle = 0;
 
-  // Diagnostics State
+  // Diagnostics State (Engine ECU + ABS/ESP + Airbag/SRS)
   bool _isScanningDtcs = false;
   List<DtcCode> _dtcs = [];
+  List<DtcCode> _absDtcs = [];
+  List<DtcCode> _airbagDtcs = [];
+  String? _absRespondedHeader;
+  String? _airbagRespondedHeader;
+  String? _udsNotice;
+  VehicleBrandProfile _brandProfile = VehicleBrandProfile.autoScan;
   Map<String, double> _freezeFrame = {};
   List<ReadinessMonitor> _readinessMonitors = [];
 
@@ -201,8 +208,30 @@ class ObdProvider extends ChangeNotifier {
 
   bool get isScanningDtcs => _isScanningDtcs;
   List<DtcCode> get dtcs => List.unmodifiable(_dtcs);
+  List<DtcCode> get absDtcs => List.unmodifiable(_absDtcs);
+  List<DtcCode> get airbagDtcs => List.unmodifiable(_airbagDtcs);
+  String? get absRespondedHeader => _absRespondedHeader;
+  String? get airbagRespondedHeader => _airbagRespondedHeader;
+  String? get udsNotice => _udsNotice;
+  VehicleBrandProfile get brandProfile => _brandProfile;
   Map<String, double> get freezeFrame => Map.unmodifiable(_freezeFrame);
   List<ReadinessMonitor> get readinessMonitors => List.unmodifiable(_readinessMonitors);
+
+  void setBrandProfile(VehicleBrandProfile profile) {
+    _brandProfile = profile;
+    notifyListeners();
+  }
+
+  List<DtcCode> dtcsForModule(DiagnosticModule module) {
+    switch (module) {
+      case DiagnosticModule.engine:
+        return dtcs;
+      case DiagnosticModule.abs:
+        return absDtcs;
+      case DiagnosticModule.airbag:
+        return airbagDtcs;
+    }
+  }
 
   AccelTimerState get accelState => _accelState;
   double get accelElapsedSec => _accelElapsedSec;
@@ -640,6 +669,84 @@ class ObdProvider extends ChangeNotifier {
         _vehicleInfo = _vehicleInfo.copyWith(milOn: false, dtcCountFromMil: 0);
       }
       return ok;
+    } finally {
+      _pollingPaused = false;
+      notifyListeners();
+    }
+  }
+
+  /// Scans ABS/ESP or Airbag/SRS over CAN UDS (Service 19 02).
+  Future<void> scanModuleDtcs(DiagnosticModule module) async {
+    if (module == DiagnosticModule.engine) {
+      await scanDtcs();
+      return;
+    }
+    if (!isConnected || _controller == null) return;
+    _isScanningDtcs = true;
+    _udsNotice = null;
+    _pollingPaused = true;
+    notifyListeners();
+
+    try {
+      await Future<void>.delayed(const Duration(milliseconds: 140));
+      final res = await _controller!.scanUdsModuleDtcs(module, _brandProfile);
+      if (module == DiagnosticModule.abs) {
+        _absDtcs = res.codes;
+        _absRespondedHeader = res.respondedHeader;
+      } else {
+        _airbagDtcs = res.codes;
+        _airbagRespondedHeader = res.respondedHeader;
+      }
+
+      if (!res.adapterSupportsHeaders) {
+        _udsNotice = isKa
+            ? 'თქვენი ELM327 ადაპტერი არ უჭერს მხარს ATSH (CAN Header) ბრძანებას. ABS/Airbag-ისთვის საჭიროა ნორმალური ELM327 v1.5 (PIC18F25K80), Vgate ან OBDLink.'
+            : 'Your ELM327 clone does not support ATSH CAN headers. ABS/Airbag scanning requires a genuine ELM327 v1.5 (PIC18F25K80), Vgate, or OBDLink adapter.';
+      } else if (res.respondedHeader == null) {
+        _udsNotice = isKa
+            ? 'მოდულმა არ უპასუხა არჩეულ CAN მისამართზე. სცადეთ სხვა მარკის პროფილი ან ჩართეთ ზამოკი (IGNITION ON).'
+            : 'Module did not respond on selected CAN address. Try another brand profile or ensure Ignition is ON.';
+      } else {
+        _scanHistory.insert(
+          0,
+          ScanHistoryEntry(
+            timestamp: DateTime.now(),
+            vehicleName: '$_vehicleTitle (${module.label(isKa)})',
+            dtcCodes: res.codes.map((e) => e.code).toList(),
+            adapterName: 'CAN ${res.respondedHeader}',
+          ),
+        );
+      }
+    } finally {
+      _isScanningDtcs = false;
+      _pollingPaused = false;
+      notifyListeners();
+    }
+  }
+
+  /// Clears ABS/ESP or Airbag/SRS trouble codes via UDS 14 FF FF FF.
+  Future<bool> clearModuleDtcs(DiagnosticModule module) async {
+    if (module == DiagnosticModule.engine) return clearDtcs();
+    if (!isConnected || _controller == null) return false;
+    _pollingPaused = true;
+    notifyListeners();
+    try {
+      await Future<void>.delayed(const Duration(milliseconds: 140));
+      final preferred =
+          module == DiagnosticModule.abs ? _absRespondedHeader : _airbagRespondedHeader;
+      final res = await _controller!.clearUdsModuleDtcs(
+        module,
+        _brandProfile,
+        preferredHeader: preferred,
+      );
+      if (res.success) {
+        if (module == DiagnosticModule.abs) {
+          _absDtcs = [];
+        } else {
+          _airbagDtcs = [];
+        }
+      }
+      return res.success;
     } finally {
       _pollingPaused = false;
       notifyListeners();

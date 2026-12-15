@@ -126,6 +126,59 @@ class ObdParser {
     return codes.toList();
   }
 
+  /// Decodes UDS Service 0x19 Sub-function 0x02 (ReadDTCInformation) responses.
+  /// Format: 59 02 <statusMask> [<DTC_HI> <DTC_MID> <DTC_LO> <status>]...
+  static List<String> parseUdsDtcs(String raw) {
+    if (isErrorResponse(raw)) return [];
+    final lines = cleanLines(raw);
+    final hexStream = StringBuffer();
+
+    final hasIsoTp = lines.any((l) => RegExp(r'^[0-9A-Fa-f]:').hasMatch(l));
+    if (hasIsoTp) {
+      for (final line in lines) {
+        final m = RegExp(r'^[0-9A-Fa-f]:\s*(.*)$').firstMatch(line);
+        if (m != null) {
+          hexStream.write(
+            m.group(1)!.replaceAll(RegExp(r'[^0-9A-Fa-f]'), '').toUpperCase(),
+          );
+        }
+      }
+    } else {
+      for (final line in lines) {
+        final compact = line.replaceAll(RegExp(r'[^0-9A-Fa-f]'), '').toUpperCase();
+        if (compact.length > 4) hexStream.write(compact);
+      }
+    }
+
+    final fullHex = hexStream.toString();
+    final idx = fullHex.indexOf('5902');
+    if (idx == -1) return [];
+
+    // Skip "5902" + 1-byte statusAvailabilityMask (6 hex chars total)
+    if (fullHex.length < idx + 6) return [];
+    final payloadHex = fullHex.substring(idx + 6);
+    final bytes = _hexToBytes(payloadHex);
+
+    final codes = <String>{};
+    // Each UDS DTC record is 4 bytes: [DTC_HI, DTC_MID, DTC_LO (FTB), Status]
+    for (int i = 0; i + 3 < bytes.length; i += 4) {
+      final b1 = bytes[i];
+      final b2 = bytes[i + 1];
+      if (b1 == 0x00 && b2 == 0x00) continue;
+      final code = decodeTwoByteDtc(b1, b2);
+      if (code != null) codes.add(code);
+    }
+    return codes.toList();
+  }
+
+  /// Checks if a UDS ClearDiagnosticInformation (14 FF FF FF) command succeeded (response 0x54).
+  static bool isUdsClearSuccess(String raw) {
+    if (isErrorResponse(raw)) return false;
+    final compact = raw.replaceAll(RegExp(r'[^0-9A-Fa-f]'), '').toUpperCase();
+    if (compact.contains('7F14')) return false; // UDS Negative Response
+    return compact.contains('54');
+  }
+
   /// Decodes two standard OBD-II DTC bytes into P/C/B/U + 4 hex digits.
   static String? decodeTwoByteDtc(int b1, int b2) {
     if (b1 == 0 && b2 == 0) return null;

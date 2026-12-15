@@ -87,5 +87,19 @@ void main() {
       expect(suv.year, 2020);
       expect(suv.bodyType, VehicleBodyType.suv);
     });
+
+    test('decodes UDS 19 02 ABS and Airbag DTCs and UDS 14 clear response', () {
+      final absCodes = ObdParser.parseUdsDtcs('59 02 FF 40 35 00 2F 52 41 00 2F');
+      expect(absCodes, containsAll(['C0035', 'C1241']));
+
+      final srsCodes = ObdParser.parseUdsDtcs('0: 59 02 FF 98 01 00\r\n1: 2F 80 50 00 2F');
+      expect(srsCodes, containsAll(['B1801', 'B0050']));
+
+      expect(ObdParser.isUdsClearSuccess('54\r\n>'), isTrue);
+      expect(ObdParser.isUdsClearSuccess('7F 14 22'), isFalse);
+
+      final clockSpring = DtcDatabase.lookup('B1801', DtcType.stored);
+      expect(clockSpring.titleKa, contains('შლეიფი'));
+    });
   });
 }

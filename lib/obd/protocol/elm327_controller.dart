@@ -6,6 +6,7 @@ import '../models/vehicle_info.dart';
 import '../transport/obd_transport.dart';
 import 'dtc_database.dart';
 import 'obd_parser.dart';
+import 'uds_module_profiles.dart';
 
 class TerminalEntry {
   final DateTime timestamp;
@@ -287,6 +288,135 @@ class Elm327Controller {
   Future<String?> readVin() async {
     final raw = await sendCommand('0902', timeout: const Duration(seconds: 4), logToTerminal: true);
     return ObdParser.parseVin(raw);
+  }
+
+  /// Scans ABS/ESP or Airbag/SRS module DTCs over CAN UDS (Service 0x19 0x02).
+  /// Always restores standard OBD-II CAN headers (ATSH 7DF / ATCRA) on exit.
+  Future<({List<DtcCode> codes, String? respondedHeader, bool adapterSupportsHeaders})>
+      scanUdsModuleDtcs(
+    DiagnosticModule module,
+    VehicleBrandProfile brand,
+  ) async {
+    final targets = UdsModuleProfiles.targetsFor(module, brand);
+    final foundCodes = <String>{};
+    String? activeHeader;
+    bool supportsHeaders = true;
+
+    try {
+      for (final target in targets) {
+        final shResp = await sendCommand(
+          'ATSH${target.txHeader}',
+          timeout: const Duration(milliseconds: 1200),
+          logToTerminal: true,
+        );
+        if (shResp.contains('?') || shResp.toUpperCase().contains('ERROR')) {
+          supportsHeaders = false;
+          break;
+        }
+        if (target.rxFilter != null) {
+          await sendCommand(
+            'ATCRA${target.rxFilter}',
+            timeout: const Duration(milliseconds: 1000),
+          );
+        } else {
+          await sendCommand('ATCRA', timeout: const Duration(milliseconds: 1000));
+        }
+
+        if (target.sessionCmd != null) {
+          await sendCommand(
+            target.sessionCmd!,
+            timeout: const Duration(milliseconds: 1200),
+          );
+        }
+
+        final raw = await sendCommand(
+          target.readDtcCmd,
+          timeout: const Duration(milliseconds: 2200),
+          logToTerminal: true,
+        );
+
+        final compact = raw.replaceAll(RegExp(r'[^0-9A-Fa-f]'), '').toUpperCase();
+        if (compact.contains('5902')) {
+          activeHeader = target.txHeader;
+          foundCodes.addAll(ObdParser.parseUdsDtcs(raw));
+          if (brand != VehicleBrandProfile.autoScan || foundCodes.isNotEmpty) {
+            break;
+          }
+        }
+      }
+    } finally {
+      await _restoreStandardObdHeaders();
+    }
+
+    final dtcList = foundCodes
+        .map((c) => DtcDatabase.lookup(c, DtcType.stored))
+        .toList();
+    return (
+      codes: dtcList,
+      respondedHeader: activeHeader,
+      adapterSupportsHeaders: supportsHeaders,
+    );
+  }
+
+  /// Clears ABS/ESP or Airbag/SRS trouble codes via UDS ClearDiagnosticInformation (14 FF FF FF).
+  /// Note: Clears soft/electrical faults; Airbag Crash Data stored in EEPROM cannot be cleared via OBD.
+  Future<({bool success, String? respondedHeader})> clearUdsModuleDtcs(
+    DiagnosticModule module,
+    VehicleBrandProfile brand, {
+    String? preferredHeader,
+  }) async {
+    final targets = UdsModuleProfiles.targetsFor(module, brand);
+    final ordered = <UdsTargetConfig>[
+      if (preferredHeader != null)
+        ...targets.where((t) => t.txHeader == preferredHeader),
+      ...targets.where((t) => t.txHeader != preferredHeader),
+    ];
+
+    bool cleared = false;
+    String? headerUsed;
+
+    try {
+      for (final target in ordered) {
+        final shResp = await sendCommand(
+          'ATSH${target.txHeader}',
+          timeout: const Duration(milliseconds: 1200),
+          logToTerminal: true,
+        );
+        if (shResp.contains('?') || shResp.toUpperCase().contains('ERROR')) {
+          break;
+        }
+        if (target.rxFilter != null) {
+          await sendCommand('ATCRA${target.rxFilter}', timeout: const Duration(milliseconds: 1000));
+        } else {
+          await sendCommand('ATCRA', timeout: const Duration(milliseconds: 1000));
+        }
+        if (target.sessionCmd != null) {
+          await sendCommand(target.sessionCmd!, timeout: const Duration(milliseconds: 1200));
+        }
+
+        final raw = await sendCommand(
+          target.clearDtcCmd,
+          timeout: const Duration(milliseconds: 2500),
+          logToTerminal: true,
+        );
+        if (ObdParser.isUdsClearSuccess(raw)) {
+          cleared = true;
+          headerUsed = target.txHeader;
+          break;
+        }
+      }
+    } finally {
+      await _restoreStandardObdHeaders();
+    }
+
+    return (success: cleared, respondedHeader: headerUsed);
+  }
+
+  Future<void> _restoreStandardObdHeaders() async {
+    try {
+      await sendCommand('ATCRA', timeout: const Duration(milliseconds: 1000));
+      await sendCommand('ATSH7DF', timeout: const Duration(milliseconds: 1000));
+    } catch (_) {}
   }
 
   void dispose() {

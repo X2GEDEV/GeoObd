@@ -5,11 +5,13 @@ import '../../core/theme/app_theme.dart';
 import '../../core/utils/unit_converter.dart';
 import '../../obd/models/connection_device.dart';
 import '../../obd/models/dtc_code.dart';
+import '../../obd/protocol/uds_module_profiles.dart';
 import '../../state/obd_provider.dart';
 import '../widgets/glass_card.dart';
 import 'ai_mechanic_screen.dart';
 
-/// GeoOBD Diagnostics screen matching the crimson-banner + DTC card + purple clear CTA layout.
+/// GeoOBD Multi-Module Diagnostics screen:
+/// Engine ECU (OBD-II 03/07/0A/04) + ABS/ESP (UDS 19 02 / 14) + Airbag SRS (UDS 19 02 / 14).
 class DiagnosticsScreen extends StatefulWidget {
   final VoidCallback onOpenConnection;
   final bool showBackButton;
@@ -25,6 +27,8 @@ class DiagnosticsScreen extends StatefulWidget {
 }
 
 class _DiagnosticsScreenState extends State<DiagnosticsScreen> {
+  DiagnosticModule _module = DiagnosticModule.engine;
+
   @override
   void initState() {
     super.initState();
@@ -42,7 +46,12 @@ class _DiagnosticsScreenState extends State<DiagnosticsScreen> {
     final s = obd.strings;
     final accent = obd.accent.primary;
     final isKa = obd.isKa;
-    final faultCount = obd.dtcs.length;
+    final activeDtcs = obd.dtcsForModule(_module);
+    final faultCount = activeDtcs.length;
+
+    final respondedHeader = _module == DiagnosticModule.abs
+        ? obd.absRespondedHeader
+        : (_module == DiagnosticModule.airbag ? obd.airbagRespondedHeader : null);
 
     return Scaffold(
       appBar: AppBar(
@@ -51,7 +60,7 @@ class _DiagnosticsScreenState extends State<DiagnosticsScreen> {
         actions: [
           if (obd.isConnected)
             IconButton(
-              onPressed: obd.isScanningDtcs ? null : obd.scanDtcs,
+              onPressed: obd.isScanningDtcs ? null : () => obd.scanModuleDtcs(_module),
               icon: obd.isScanningDtcs
                   ? SizedBox(
                       width: 18,
@@ -66,13 +75,131 @@ class _DiagnosticsScreenState extends State<DiagnosticsScreen> {
       body: SafeArea(
         child: Column(
           children: [
+            // 3-Module Selector Bar (ძრავა ECU | ABS / ESP | Airbag SRS)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(18, 6, 18, 10),
+              child: Container(
+                padding: const EdgeInsets.all(4),
+                decoration: BoxDecoration(
+                  color: AppColors.bgCard,
+                  borderRadius: BorderRadius.circular(14),
+                  border: Border.all(color: AppColors.borderSubtle),
+                ),
+                child: Row(
+                  children: DiagnosticModule.values.map((m) {
+                    final active = _module == m;
+                    final count = obd.dtcsForModule(m).length;
+                    return Expanded(
+                      child: GestureDetector(
+                        onTap: () {
+                          setState(() => _module = m);
+                          if (obd.isConnected &&
+                              obd.dtcsForModule(m).isEmpty &&
+                              !obd.isScanningDtcs) {
+                            obd.scanModuleDtcs(m);
+                          }
+                        },
+                        child: AnimatedContainer(
+                          duration: const Duration(milliseconds: 160),
+                          padding: const EdgeInsets.symmetric(vertical: 9),
+                          decoration: BoxDecoration(
+                            color: active ? accent : Colors.transparent,
+                            borderRadius: BorderRadius.circular(10),
+                          ),
+                          alignment: Alignment.center,
+                          child: Text(
+                            count > 0 ? '${m.label(isKa)} ($count)' : m.label(isKa),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 11.5,
+                              fontWeight: active ? FontWeight.w700 : FontWeight.w500,
+                              color: active ? Colors.white : AppColors.textSecondary,
+                            ),
+                          ),
+                        ),
+                      ),
+                    );
+                  }).toList(),
+                ),
+              ),
+            ),
+
+            // Brand CAN Profile Selector when on ABS or Airbag tab
+            if (_module != DiagnosticModule.engine)
+              Padding(
+                padding: const EdgeInsets.fromLTRB(18, 0, 18, 10),
+                child: Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 4),
+                  decoration: BoxDecoration(
+                    color: AppColors.bgCard,
+                    borderRadius: BorderRadius.circular(13),
+                    border: Border.all(color: AppColors.borderSubtle),
+                  ),
+                  child: Row(
+                    children: [
+                      Icon(
+                        _module == DiagnosticModule.abs
+                            ? Icons.album_outlined
+                            : Icons.airline_seat_recline_extra_rounded,
+                        size: 18,
+                        color: accent,
+                      ),
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: DropdownButtonHideUnderline(
+                          child: DropdownButton<VehicleBrandProfile>(
+                            value: obd.brandProfile,
+                            dropdownColor: AppColors.bgCardElevated,
+                            isDense: true,
+                            style: const TextStyle(
+                              fontSize: 13,
+                              fontWeight: FontWeight.w600,
+                              color: AppColors.textPrimary,
+                            ),
+                            items: VehicleBrandProfile.values
+                                .map(
+                                  (b) => DropdownMenuItem(
+                                    value: b,
+                                    child: Text(b.label(isKa)),
+                                  ),
+                                )
+                                .toList(),
+                            onChanged: (v) {
+                              if (v != null) obd.setBrandProfile(v);
+                            },
+                          ),
+                        ),
+                      ),
+                      if (respondedHeader != null)
+                        Container(
+                          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                          decoration: BoxDecoration(
+                            color: AppColors.statusOk.withValues(alpha: 0.16),
+                            borderRadius: BorderRadius.circular(8),
+                          ),
+                          child: Text(
+                            'CAN $respondedHeader',
+                            style: const TextStyle(
+                              fontSize: 10.5,
+                              fontWeight: FontWeight.w700,
+                              color: AppColors.statusOk,
+                            ),
+                          ),
+                        ),
+                    ],
+                  ),
+                ),
+              ),
+
             Expanded(
               child: ListView(
-                padding: const EdgeInsets.fromLTRB(18, 8, 18, 20),
+                padding: const EdgeInsets.fromLTRB(18, 2, 18, 20),
                 physics: const BouncingScrollPhysics(),
                 children: [
-                  // Hero Status Card (Red when faults exist, Green when healthy)
+                  // Hero Status Card
                   _StatusHeroBanner(
+                    module: _module,
                     faultCount: faultCount,
                     isScanning: obd.isScanningDtcs,
                     isConnected: obd.isConnected,
@@ -80,25 +207,57 @@ class _DiagnosticsScreenState extends State<DiagnosticsScreen> {
                     accent: accent,
                     onTapAction: !obd.isConnected
                         ? widget.onOpenConnection
-                        : obd.scanDtcs,
+                        : () => obd.scanModuleDtcs(_module),
                   ),
 
-                  const SizedBox(height: 16),
+                  // UDS Compatibility Notice (if clone ELM327 blocked ATSH or no response)
+                  if (_module != DiagnosticModule.engine && obd.udsNotice != null) ...[
+                    const SizedBox(height: 12),
+                    GlassCard(
+                      padding: const EdgeInsets.all(13),
+                      borderColor: AppColors.statusWarn.withValues(alpha: 0.5),
+                      child: Row(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          const Icon(Icons.info_outline_rounded,
+                              color: AppColors.statusWarn, size: 19),
+                          const SizedBox(width: 10),
+                          Expanded(
+                            child: Text(
+                              obd.udsNotice!,
+                              style: const TextStyle(
+                                fontSize: 12,
+                                color: AppColors.textSecondary,
+                                height: 1.35,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
+
+                  const SizedBox(height: 14),
 
                   // Demo Quick Faults Helper
                   if (obd.isConnected &&
                       faultCount == 0 &&
                       obd.activeDevice?.type == AdapterTransportType.demo)
                     Padding(
-                      padding: const EdgeInsets.only(bottom: 12),
+                      padding: const EdgeInsets.only(bottom: 10),
                       child: Center(
                         child: TextButton.icon(
-                          onPressed: obd.injectDemoFaults,
+                          onPressed: () {
+                            obd.injectDemoFaults();
+                            if (_module != DiagnosticModule.engine) {
+                              obd.scanModuleDtcs(_module);
+                            }
+                          },
                           icon: Icon(Icons.bug_report_outlined, size: 17, color: accent),
                           label: Text(
                             isKa
-                                ? 'Demo შეცდომების სიმულაცია (P0420, P0300)'
-                                : 'Simulate Demo DTCs (P0420, P0300)',
+                                ? 'Demo შეცდომების სიმულაცია'
+                                : 'Simulate Demo Faults',
                             style: TextStyle(color: accent, fontSize: 12.5),
                           ),
                         ),
@@ -106,9 +265,8 @@ class _DiagnosticsScreenState extends State<DiagnosticsScreen> {
                     ),
 
                   // DTC Cards with Left Colored Accent Bar
-                  if (obd.dtcs.isNotEmpty)
-                    ...obd.dtcs.asMap().entries.map((entry) {
-                      final dtc = entry.value;
+                  if (activeDtcs.isNotEmpty)
+                    ...activeDtcs.map((dtc) {
                       return Padding(
                         padding: const EdgeInsets.only(bottom: 12),
                         child: _GeoDtcCard(
@@ -130,8 +288,8 @@ class _DiagnosticsScreenState extends State<DiagnosticsScreen> {
                       );
                     }),
 
-                  // Freeze Frame Snapshot (Mode 02)
-                  if (obd.freezeFrame.isNotEmpty) ...[
+                  // Engine-specific Freeze Frame & I/M Readiness
+                  if (_module == DiagnosticModule.engine && obd.freezeFrame.isNotEmpty) ...[
                     const SizedBox(height: 6),
                     GlassCard(
                       padding: const EdgeInsets.all(15),
@@ -174,8 +332,7 @@ class _DiagnosticsScreenState extends State<DiagnosticsScreen> {
                     ),
                   ],
 
-                  // I/M Emissions Readiness Monitors
-                  if (obd.readinessMonitors.isNotEmpty) ...[
+                  if (_module == DiagnosticModule.engine && obd.readinessMonitors.isNotEmpty) ...[
                     const SizedBox(height: 12),
                     GlassCard(
                       padding: const EdgeInsets.all(15),
@@ -227,45 +384,76 @@ class _DiagnosticsScreenState extends State<DiagnosticsScreen> {
               ),
             ),
 
-            // Full-width Vivid Purple Bottom Action Button (matches GeoOBD mockup)
+            // Bottom Full-Width Action Bar: Scan + Clear / Reset Light
             Padding(
               padding: const EdgeInsets.fromLTRB(18, 6, 18, 16),
-              child: SizedBox(
-                width: double.infinity,
-                height: 52,
-                child: FilledButton.icon(
-                  onPressed: !obd.isConnected
-                      ? widget.onOpenConnection
-                      : (faultCount > 0
-                          ? () => _confirmClearDtcs(context, obd)
-                          : (obd.isScanningDtcs ? null : obd.scanDtcs)),
-                  icon: Icon(
-                    !obd.isConnected
-                        ? Icons.bluetooth_searching_rounded
-                        : (faultCount > 0
-                            ? Icons.delete_outline_rounded
-                            : Icons.radar_rounded),
-                    size: 20,
-                  ),
-                  label: Text(
-                    !obd.isConnected
-                        ? (isKa ? 'OBD2 დაკავშირება' : 'Connect OBD2')
-                        : (faultCount > 0
-                            ? (isKa ? 'შეცდომების წაშლა' : 'Clear Trouble Codes')
-                            : (isKa ? 'ხელახალი სკანირება' : 'Scan Again')),
-                    style: const TextStyle(
-                      fontSize: 15,
-                      fontWeight: FontWeight.w700,
+              child: Row(
+                children: [
+                  if (obd.isConnected && _module != DiagnosticModule.engine) ...[
+                    Expanded(
+                      flex: 2,
+                      child: SizedBox(
+                        height: 52,
+                        child: OutlinedButton.icon(
+                          onPressed: obd.isScanningDtcs
+                              ? null
+                              : () => obd.scanModuleDtcs(_module),
+                          icon: Icon(Icons.radar_rounded, size: 19, color: accent),
+                          label: Text(
+                            isKa ? 'სკანი' : 'Scan',
+                            style: TextStyle(color: accent, fontWeight: FontWeight.w700),
+                          ),
+                          style: OutlinedButton.styleFrom(
+                            side: BorderSide(color: accent.withValues(alpha: 0.55)),
+                            shape: RoundedRectangleBorder(
+                              borderRadius: BorderRadius.circular(14),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 10),
+                  ],
+                  Expanded(
+                    flex: 3,
+                    child: SizedBox(
+                      height: 52,
+                      child: FilledButton.icon(
+                        onPressed: !obd.isConnected
+                            ? widget.onOpenConnection
+                            : (faultCount > 0 || _module != DiagnosticModule.engine
+                                ? () => _confirmClearModule(context, obd)
+                                : (obd.isScanningDtcs
+                                    ? null
+                                    : () => obd.scanModuleDtcs(_module))),
+                        icon: Icon(
+                          !obd.isConnected
+                              ? Icons.bluetooth_searching_rounded
+                              : (faultCount > 0 || _module != DiagnosticModule.engine
+                                  ? Icons.delete_outline_rounded
+                                  : Icons.radar_rounded),
+                          size: 20,
+                        ),
+                        label: Text(
+                          !obd.isConnected
+                              ? (isKa ? 'OBD2 დაკავშირება' : 'Connect OBD2')
+                              : _clearButtonLabel(isKa, faultCount),
+                          style: const TextStyle(
+                            fontSize: 14.5,
+                            fontWeight: FontWeight.w700,
+                          ),
+                        ),
+                        style: FilledButton.styleFrom(
+                          backgroundColor: accent,
+                          foregroundColor: Colors.white,
+                          shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(14),
+                          ),
+                        ),
+                      ),
                     ),
                   ),
-                  style: FilledButton.styleFrom(
-                    backgroundColor: accent,
-                    foregroundColor: Colors.white,
-                    shape: RoundedRectangleBorder(
-                      borderRadius: BorderRadius.circular(14),
-                    ),
-                  ),
-                ),
+                ],
               ),
             ),
           ],
@@ -274,8 +462,38 @@ class _DiagnosticsScreenState extends State<DiagnosticsScreen> {
     );
   }
 
-  Future<void> _confirmClearDtcs(BuildContext context, ObdProvider obd) async {
+  String _clearButtonLabel(bool isKa, int faultCount) {
+    if (_module == DiagnosticModule.airbag) {
+      return isKa ? 'Airbag ნათურის ჩაქრობა' : 'Clear Airbag (SRS)';
+    }
+    if (_module == DiagnosticModule.abs) {
+      return isKa ? 'ABS შეცდომების წაშლა' : 'Clear ABS Codes';
+    }
+    return faultCount > 0
+        ? (isKa ? 'შეცდომების წაშლა' : 'Clear Trouble Codes')
+        : (isKa ? 'ხელახალი სკანირება' : 'Scan Again');
+  }
+
+  Future<void> _confirmClearModule(BuildContext context, ObdProvider obd) async {
     final s = obd.strings;
+    final isKa = obd.isKa;
+
+    final (title, body) = switch (_module) {
+      DiagnosticModule.engine => (s.clearCodesTitle, s.clearCodesBody),
+      DiagnosticModule.abs => (
+          isKa ? 'წავშალოთ ABS / ESP შეცდომები?' : 'Clear ABS / ESP Trouble Codes?',
+          isKa
+              ? 'გაიგზავნება UDS წაშლის ბრძანება (14 FF FF FF) ABS ბლოკში. რეკომენდებულია ზამოკი იყოს ჩართული, ავტომობილი კი გაჩერებული.'
+              : 'Sends UDS ClearDiagnosticInformation (14 FF FF FF) to the ABS controller. Keep vehicle parked with Ignition ON.',
+        ),
+      DiagnosticModule.airbag => (
+          isKa ? 'ჩავაქროთ Airbag (SRS) შეცდომები?' : 'Clear Airbag (SRS) Codes?',
+          isKa
+              ? 'გაიგზავნება UDS წაშლის ბრძანება (14 FF FF FF) SRS ბლოკში. იშლება ელექტრული შეცდომები (შტეკერი, შლეიფი, ძაბვა). შენიშვნა: ავარიის შემდეგ ჩაწერილი Crash Data OBD-ით არ იშლება.'
+              : 'Sends UDS Clear (14 FF FF FF) to the SRS Airbag module. Clears electrical/soft faults; deployed Crash Data in EEPROM cannot be cleared over OBD.',
+        ),
+    };
+
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
@@ -284,8 +502,8 @@ class _DiagnosticsScreenState extends State<DiagnosticsScreen> {
           borderRadius: BorderRadius.circular(20),
           side: const BorderSide(color: AppColors.borderBright),
         ),
-        title: Text(s.clearCodesTitle, style: const TextStyle(fontSize: 16.5, fontWeight: FontWeight.w700)),
-        content: Text(s.clearCodesBody, style: const TextStyle(color: AppColors.textSecondary, fontSize: 13)),
+        title: Text(title, style: const TextStyle(fontSize: 16.5, fontWeight: FontWeight.w700)),
+        content: Text(body, style: const TextStyle(color: AppColors.textSecondary, fontSize: 13)),
         actions: [
           TextButton(onPressed: () => Navigator.pop(ctx, false), child: Text(s.cancel)),
           FilledButton(
@@ -298,14 +516,18 @@ class _DiagnosticsScreenState extends State<DiagnosticsScreen> {
     );
 
     if (confirmed == true && context.mounted) {
-      final ok = await obd.clearDtcs();
+      final ok = await obd.clearModuleDtcs(_module);
       if (context.mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
             content: Text(
               ok
-                  ? (obd.isKa ? 'შეცდომები წარმატებით წაიშალა (Mode 04)' : 'Codes cleared successfully')
-                  : (obd.isKa ? 'შეცდომების წაშლა ვერ მოხერხდა' : 'Failed to clear codes'),
+                  ? (isKa
+                      ? '${_module.label(true)} შეცდომები წარმატებით წაიშალა!'
+                      : '${_module.label(false)} codes cleared successfully!')
+                  : (isKa
+                      ? 'წაშლა ვერ მოხერხდა — შეამოწმეთ მარკის პროფილი ან ადაპტერი'
+                      : 'Clear failed — check brand profile or adapter support'),
             ),
           ),
         );
@@ -315,6 +537,7 @@ class _DiagnosticsScreenState extends State<DiagnosticsScreen> {
 }
 
 class _StatusHeroBanner extends StatelessWidget {
+  final DiagnosticModule module;
   final int faultCount;
   final bool isScanning;
   final bool isConnected;
@@ -323,6 +546,7 @@ class _StatusHeroBanner extends StatelessWidget {
   final VoidCallback onTapAction;
 
   const _StatusHeroBanner({
+    required this.module,
     required this.faultCount,
     required this.isScanning,
     required this.isConnected,
@@ -338,11 +562,19 @@ class _StatusHeroBanner extends StatelessWidget {
         ? accent
         : (hasFaults ? AppColors.statusError : AppColors.statusOk);
 
+    final iconData = !isConnected
+        ? Icons.bluetooth_searching_rounded
+        : (hasFaults
+            ? (module == DiagnosticModule.airbag
+                ? Icons.airline_seat_recline_extra_rounded
+                : Icons.warning_amber_rounded)
+            : Icons.verified_rounded);
+
     return GestureDetector(
       onTap: onTapAction,
       child: Container(
         width: double.infinity,
-        padding: const EdgeInsets.symmetric(vertical: 24, horizontal: 20),
+        padding: const EdgeInsets.symmetric(vertical: 22, horizontal: 20),
         decoration: BoxDecoration(
           borderRadius: BorderRadius.circular(20),
           gradient: LinearGradient(
@@ -361,29 +593,28 @@ class _StatusHeroBanner extends StatelessWidget {
           children: [
             if (isScanning)
               SizedBox(
-                width: 44,
-                height: 44,
+                width: 42,
+                height: 42,
                 child: CircularProgressIndicator(strokeWidth: 3, color: bannerColor),
               )
             else
-              Icon(
-                !isConnected
-                    ? Icons.bluetooth_searching_rounded
-                    : (hasFaults ? Icons.warning_amber_rounded : Icons.verified_rounded),
-                size: 48,
-                color: bannerColor,
-              ),
-            const SizedBox(height: 12),
+              Icon(iconData, size: 46, color: bannerColor),
+            const SizedBox(height: 10),
             Text(
               isScanning
-                  ? (isKa ? 'იკითხება ECU...' : 'Scanning ECU...')
+                  ? (isKa ? 'იკითხება ${module.label(true)}...' : 'Scanning ${module.label(false)}...')
                   : !isConnected
                       ? (isKa ? 'OBD2 არ არის დაკავშირებული' : 'Adapter Not Connected')
                       : (hasFaults
-                          ? (isKa ? 'ნაპოვნია $faultCount შეცდომა' : 'Found $faultCount Trouble Codes')
-                          : (isKa ? 'შეცდომები არ მოიძებნა' : 'No Trouble Codes Found')),
+                          ? (isKa
+                              ? '${module.label(true)}: ნაპოვნია $faultCount შეცდომა'
+                              : '${module.label(false)}: $faultCount Faults Found')
+                          : (isKa
+                              ? '${module.label(true)}: შეცდომები არ მოიძებნა'
+                              : '${module.label(false)}: No Faults Found')),
+              textAlign: TextAlign.center,
               style: TextStyle(
-                fontSize: 19,
+                fontSize: 17.5,
                 fontWeight: FontWeight.w800,
                 color: hasFaults ? const Color(0xFFFF6B6B) : AppColors.textPrimary,
               ),
@@ -396,14 +627,14 @@ class _StatusHeroBanner extends StatelessWidget {
                       : 'Tap here to connect your ELM327 adapter')
                   : (hasFaults
                       ? (isKa
-                          ? 'მანქანაში დაფიქსირდა შეცდომის კოდები (DTC)'
-                          : 'Diagnostic trouble codes detected in vehicle ECU')
+                          ? 'დააჭირეთ კოდს დეტალებისა და AI მექანიკოსის რჩევისთვის'
+                          : 'Tap any code for details and AI Mechanic advice')
                       : (isKa
-                          ? 'ყველა სისტემა მწყობრშია — Check Engine გამორთულია'
-                          : 'All monitored systems healthy — MIL is OFF')),
+                          ? 'სისტემა მწყობრშია — სკანირებისთვის დააჭირეთ აქ'
+                          : 'System healthy — tap here to re-scan')),
               textAlign: TextAlign.center,
               style: const TextStyle(
-                fontSize: 12.5,
+                fontSize: 12,
                 color: AppColors.textSecondary,
               ),
             ),

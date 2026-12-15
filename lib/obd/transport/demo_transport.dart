@@ -39,6 +39,10 @@ class DemoObdTransport implements ObdTransport {
   // Simulated DTC storage matching GeoOBD demo (P0420, P0300 — can be cleared with Mode 04!)
   List<String> _storedDtcs = ['0420', '0300']; // P0420, P0300
   List<String> _pendingDtcs = [];
+  // Simulated UDS ABS & Airbag DTCs (can be scanned via 1902 and cleared via 14FFFFFF!)
+  List<String> _absUdsDtcs = ['4035002F', '5241002F']; // C0035 (0x4035), C1241 (0x5241)
+  List<String> _airbagUdsDtcs = ['9801002F', '8050002F']; // B1801 (0x9801), B0050 (0x8050)
+  String _activeCanHeader = '7DF';
 
   @override
   AdapterTransportType get transportType => AdapterTransportType.demo;
@@ -62,6 +66,8 @@ class DemoObdTransport implements ObdTransport {
   void injectSampleFaults() {
     _storedDtcs = ['0420', '0300'];
     _pendingDtcs = ['0171'];
+    _absUdsDtcs = ['4035002F', '5241002F'];
+    _airbagUdsDtcs = ['9801002F', '8050002F'];
   }
 
   @override
@@ -214,15 +220,51 @@ class DemoObdTransport implements ObdTransport {
   }
 
   String _buildResponse(String cmd) {
-    // ELM327 AT Commands
+    // ELM327 AT Commands (including CAN Header ATSH & Receive Filter ATCRA for UDS ABS/SRS)
     if (cmd == 'ATZ') return 'ELM327 v2.3 (ApexSim)';
     if (cmd == 'ATI') return 'ELM327 v2.3';
-    if (cmd.startsWith('ATE') ||
+    if (cmd.startsWith('ATSH')) {
+      _activeCanHeader = cmd.substring(4);
+      return 'OK';
+    }
+    if (cmd.startsWith('ATCRA') ||
+        cmd.startsWith('ATE') ||
         cmd.startsWith('ATL') ||
         cmd.startsWith('ATS') ||
         cmd.startsWith('ATH') ||
         cmd.startsWith('ATSP')) {
       return 'OK';
+    }
+    if (cmd == '1003') return '5003003201F4'; // UDS Extended Session OK
+
+    // UDS Service 19 02 (ReadDTCInformation) for ABS & Airbag modules
+    if (cmd.startsWith('1902')) {
+      const absHeaders = {'7B0', '760', '713', '7D1', '740', '7E4', '6F1'};
+      const airbagHeaders = {'780', '715', '7D2', '737', '752'};
+      if (absHeaders.contains(_activeCanHeader)) {
+        if (_absUdsDtcs.isEmpty) return '5902FF';
+        return '5902FF${_absUdsDtcs.join()}';
+      }
+      if (airbagHeaders.contains(_activeCanHeader)) {
+        if (_airbagUdsDtcs.isEmpty) return '5902FF';
+        return '5902FF${_airbagUdsDtcs.join()}';
+      }
+      return 'NO DATA';
+    }
+
+    // UDS Service 14 FF FF FF (ClearDiagnosticInformation) for ABS & Airbag modules
+    if (cmd == '14FFFFFF') {
+      const absHeaders = {'7B0', '760', '713', '7D1', '740', '7E4', '6F1'};
+      const airbagHeaders = {'780', '715', '7D2', '737', '752'};
+      if (absHeaders.contains(_activeCanHeader)) {
+        _absUdsDtcs = [];
+        return '54';
+      }
+      if (airbagHeaders.contains(_activeCanHeader)) {
+        _airbagUdsDtcs = [];
+        return '54';
+      }
+      return 'NO DATA';
     }
     if (cmd == 'ATDP') return 'AUTO, ISO 15765-4 (CAN 11/500)';
     if (cmd == 'ATDPN') return 'A6';
