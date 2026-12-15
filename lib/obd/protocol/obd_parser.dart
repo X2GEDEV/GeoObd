@@ -21,8 +21,27 @@ class ObdParser {
         upper.contains('UNABLE TO CONNECT') ||
         upper.contains('CAN ERROR') ||
         upper.contains('BUS ERROR') ||
+        upper.contains('BUS BUSY') ||
+        upper.contains('DATA ERROR') ||
+        upper.contains('FB ERROR') ||
+        upper.contains('BUFFER FULL') ||
+        upper.contains('LV RESET') ||
+        upper.contains('ACT ALERT') ||
+        upper.contains('LP ALERT') ||
+        upper.contains('STOPPED') ||
+        upper.contains('TIMEOUT') ||
+        upper.contains('NOT CONNECTED') ||
+        upper.contains('DISPOSED') ||
         upper.contains('?') ||
         upper.contains('ERROR');
+  }
+
+  /// Returns true only if the line consists purely of hexadecimal characters and whitespace.
+  /// Prevents English adapter status/error text from ever being parsed as fake DTCs.
+  static bool _isPureHexLine(String line) {
+    final trimmed = line.trim();
+    if (trimmed.isEmpty) return false;
+    return RegExp(r'^[0-9A-Fa-f\s]+$').hasMatch(trimmed);
   }
 
   /// Extracts payload bytes for a Mode 01/02 response such as "41 0C 1A F8" or "410C1AF8".
@@ -78,52 +97,110 @@ class ObdParser {
   }
 
   /// Parses Mode 03 (0x43), Mode 07 (0x47), or Mode 0A (0x4A) DTC strings.
-  /// Handles both single-frame and ISO-TP multi-frame (0:, 1:, 2:) CAN payloads.
+  /// Strictly rejects non-hex adapter error text and parses each ECU response independently
+  /// so multi-ECU replies (e.g. Engine "43 00" + TCM "43 00") never combine into fake DTCs.
   static List<String> parseDtcCodes(String raw, {required int responseModeByte}) {
     if (isErrorResponse(raw)) return [];
     final modeHex = responseModeByte.toRadixString(16).toUpperCase().padLeft(2, '0');
+    final reqModeHex = (responseModeByte - 0x40).toRadixString(16).toUpperCase().padLeft(2, '0');
     final lines = cleanLines(raw);
-    final hexStream = StringBuffer();
-
-    final hasIsoTp = lines.any((l) => RegExp(r'^[0-9A-Fa-f]:').hasMatch(l));
-    if (hasIsoTp) {
-      for (final line in lines) {
-        final match = RegExp(r'^[0-9A-Fa-f]:\s*(.*)$').firstMatch(line);
-        if (match != null) {
-          hexStream.write(match.group(1)!.replaceAll(RegExp(r'[^0-9A-Fa-f]'), '').toUpperCase());
-        }
-      }
-    } else {
-      for (final line in lines) {
-        final compact = line.replaceAll(RegExp(r'[^0-9A-Fa-f]'), '').toUpperCase();
-        if (compact.contains(modeHex)) {
-          hexStream.write(compact);
-        }
-      }
-    }
-
-    var fullHex = hexStream.toString();
-    final idx = fullHex.indexOf(modeHex);
-    if (idx == -1) return [];
-    fullHex = fullHex.substring(idx + 2);
-
-    // On CAN (ISO 15765-4), the byte immediately after 43/47/4A is often the DTC count.
-    // Heuristic: if fullHex length is odd in bytes (e.g. 1 + 2*N bytes), strip leading count byte.
-    final bytes = _hexToBytes(fullHex);
-    int offset = 0;
-    if (bytes.length >= 3 && bytes.length.isOdd && bytes[0] <= 20) {
-      offset = 1;
-    }
-
     final codes = <String>{};
-    for (int i = offset; i + 1 < bytes.length; i += 2) {
+
+    // Split into ISO-TP multi-frame groups (0:, 1:, 2:) vs single-frame ECU lines.
+    final isoGroups = <StringBuffer>[];
+    final singleLines = <String>[];
+
+    for (final line in lines) {
+      final isoMatch = RegExp(r'^([0-9A-Fa-f]):\s*(.*)$').firstMatch(line);
+      if (isoMatch != null) {
+        final frameIndex = isoMatch.group(1)!.toUpperCase();
+        final payload = isoMatch.group(2)!.trim();
+        if (!_isPureHexLine(payload)) continue;
+        if (frameIndex == '0' || isoGroups.isEmpty) {
+          isoGroups.add(StringBuffer());
+        }
+        isoGroups.last.write(payload.replaceAll(RegExp(r'\s+'), '').toUpperCase());
+      } else {
+        if (!_isPureHexLine(line)) continue;
+        final compact = line.replaceAll(RegExp(r'\s+'), '').toUpperCase();
+        // Skip bare ISO-TP length headers like "00A" or "014"
+        if (compact.length <= 3) continue;
+        // Skip UDS/OBD negative responses like 7F0311 / 7F0711 / 7F0A11
+        if (compact.contains('7F$reqModeHex')) continue;
+        singleLines.add(compact);
+      }
+    }
+
+    // 1. Parse each ISO-TP multi-frame ECU response independently
+    for (final buf in isoGroups) {
+      _extractDtcsFromSingleEcuHex(buf.toString(), modeHex, codes, isCanIsoTp: true);
+    }
+
+    // 2. Parse each single-frame ECU line independently (never concatenate different ECUs!)
+    for (final compact in singleLines) {
+      _extractDtcsFromSingleEcuHex(compact, modeHex, codes, isCanIsoTp: false);
+    }
+
+    return codes.toList();
+  }
+
+  static void _extractDtcsFromSingleEcuHex(
+    String compactHex,
+    String modeHex,
+    Set<String> outCodes, {
+    required bool isCanIsoTp,
+  }) {
+    // Strip optional 11-bit CAN header (e.g. 7E8 / 7E9) + PCI length byte if adapter left ATH1 on
+    var hex = compactHex;
+    if (hex.startsWith('7E') && hex.length >= 6 && hex.substring(3).contains(modeHex)) {
+      final afterHeader = hex.substring(3);
+      final modePos = afterHeader.indexOf(modeHex);
+      if (modePos == 0 || modePos == 2) {
+        hex = afterHeader.substring(modePos);
+      }
+    }
+
+    final idx = hex.indexOf(modeHex);
+    if (idx == -1 || idx.isOdd) return;
+    final payloadHex = hex.substring(idx + 2);
+    if (payloadHex.length < 2) return;
+
+    final bytes = _hexToBytes(payloadHex);
+    if (bytes.isEmpty) return;
+
+    // If all bytes are 0x00, ECU reports zero trouble codes
+    if (bytes.every((b) => b == 0x00)) return;
+
+    // Detect CAN format (ISO 15765-4): first byte after 43/47/4A is exact DTC count N.
+    // Valid CAN count frame:
+    // - Count == 0 followed by zeros -> 0 DTCs
+    // - Count in 1..40 and available pairs >= count (on ISO-TP or odd-length single frame)
+    int offset = 0;
+    int maxPairs = bytes.length ~/ 2;
+
+    if (isCanIsoTp || bytes.length.isOdd) {
+      final count = bytes[0];
+      if (count == 0) return;
+      if (count <= 40 && (bytes.length - 1) >= count * 2) {
+        offset = 1;
+        maxPairs = count;
+      }
+    } else if (bytes.length == 2 && bytes[0] == 0x00) {
+      // e.g. "43 00 00"
+      return;
+    }
+
+    int decodedCount = 0;
+    for (int i = offset; i + 1 < bytes.length && decodedCount < maxPairs; i += 2) {
       final b1 = bytes[i];
       final b2 = bytes[i + 1];
-      if (b1 == 0x00 && b2 == 0x00) continue;
+      if ((b1 == 0x00 && b2 == 0x00) || (b1 == 0xFF && b2 == 0xFF)) continue;
       final code = decodeTwoByteDtc(b1, b2);
-      if (code != null) codes.add(code);
+      if (code != null && RegExp(r'^[PCBU][0-3][0-9A-F]{3}$').hasMatch(code)) {
+        outCodes.add(code);
+        decodedCount++;
+      }
     }
-    return codes.toList();
   }
 
   /// Decodes UDS Service 0x19 Sub-function 0x02 (ReadDTCInformation) responses.
@@ -134,18 +211,16 @@ class ObdParser {
     final hexStream = StringBuffer();
 
     final hasIsoTp = lines.any((l) => RegExp(r'^[0-9A-Fa-f]:').hasMatch(l));
-    if (hasIsoTp) {
-      for (final line in lines) {
-        final m = RegExp(r'^[0-9A-Fa-f]:\s*(.*)$').firstMatch(line);
-        if (m != null) {
-          hexStream.write(
-            m.group(1)!.replaceAll(RegExp(r'[^0-9A-Fa-f]'), '').toUpperCase(),
-          );
-        }
-      }
-    } else {
-      for (final line in lines) {
-        final compact = line.replaceAll(RegExp(r'[^0-9A-Fa-f]'), '').toUpperCase();
+    for (final line in lines) {
+      final m = RegExp(r'^([0-9A-Fa-f]):\s*(.*)$').firstMatch(line);
+      if (m != null) {
+        final payload = m.group(2)!.trim();
+        if (!_isPureHexLine(payload)) continue;
+        hexStream.write(payload.replaceAll(RegExp(r'\s+'), '').toUpperCase());
+      } else if (!hasIsoTp) {
+        if (!_isPureHexLine(line)) continue;
+        final compact = line.replaceAll(RegExp(r'\s+'), '').toUpperCase();
+        if (compact.contains('7F19')) continue;
         if (compact.length > 4) hexStream.write(compact);
       }
     }
@@ -171,12 +246,47 @@ class ObdParser {
     return codes.toList();
   }
 
+  /// Checks if Mode 04 (Clear DTCs) succeeded with a genuine positive response 0x44.
+  /// Rejects negative responses (7F 04 XX), timeouts, and error text.
+  static ({bool ok, bool conditionsNotMet, String raw}) parseClearMode04Result(String raw) {
+    if (isErrorResponse(raw)) {
+      return (ok: false, conditionsNotMet: false, raw: raw);
+    }
+    final lines = cleanLines(raw);
+    bool hasPositive44 = false;
+    bool hasConditionsNotMet = false;
+
+    for (final line in lines) {
+      if (!_isPureHexLine(line)) continue;
+      final compact = line.replaceAll(RegExp(r'\s+'), '').toUpperCase();
+      if (compact.contains('7F0422') || compact.contains('7F04')) {
+        hasConditionsNotMet = true;
+      } else if (compact == '44' ||
+          compact.startsWith('44') ||
+          (compact.startsWith('7E') && compact.contains('44'))) {
+        hasPositive44 = true;
+      }
+    }
+
+    return (
+      ok: hasPositive44 && !hasConditionsNotMet,
+      conditionsNotMet: hasConditionsNotMet,
+      raw: raw,
+    );
+  }
+
   /// Checks if a UDS ClearDiagnosticInformation (14 FF FF FF) command succeeded (response 0x54).
   static bool isUdsClearSuccess(String raw) {
     if (isErrorResponse(raw)) return false;
-    final compact = raw.replaceAll(RegExp(r'[^0-9A-Fa-f]'), '').toUpperCase();
-    if (compact.contains('7F14')) return false; // UDS Negative Response
-    return compact.contains('54');
+    for (final line in cleanLines(raw)) {
+      if (!_isPureHexLine(line)) continue;
+      final compact = line.replaceAll(RegExp(r'\s+'), '').toUpperCase();
+      if (compact.contains('7F14')) return false;
+      if (compact == '54' || compact.startsWith('54') || compact.endsWith('54')) {
+        return true;
+      }
+    }
+    return false;
   }
 
   /// Decodes two standard OBD-II DTC bytes into P/C/B/U + 4 hex digits.

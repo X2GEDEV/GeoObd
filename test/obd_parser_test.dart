@@ -101,5 +101,24 @@ void main() {
       final clockSpring = DtcDatabase.lookup('B1801', DtcType.stored);
       expect(clockSpring.titleKa, contains('შლეიფი'));
     });
+
+    test('never creates fake DTCs from multi-ECU 43 00 or adapter error text', () {
+      expect(ObdParser.parseDtcCodes('43 00\r\n43 00\r\n>', responseModeByte: 0x43), isEmpty);
+      expect(ObdParser.parseDtcCodes('7E8 02 43 00\r\n7E9 02 43 00', responseModeByte: 0x43), isEmpty);
+      expect(ObdParser.parseDtcCodes('SEARCHING...\r\nUNABLE TO CONNECT', responseModeByte: 0x43), isEmpty);
+      expect(ObdParser.parseDtcCodes('BUS BUSY\r\nBUFFER FULL', responseModeByte: 0x43), isEmpty);
+      expect(ObdParser.parseDtcCodes('7F 03 11', responseModeByte: 0x43), isEmpty);
+      expect(ObdParser.parseDtcCodes('7F 0A 11', responseModeByte: 0x4A), isEmpty);
+    });
+
+    test('strictly validates Mode 04 clear responses', () {
+      expect(ObdParser.parseClearMode04Result('44\r\n>').ok, isTrue);
+      expect(ObdParser.parseClearMode04Result('7E8 01 44').ok, isTrue);
+      final rejected = ObdParser.parseClearMode04Result('7F 04 22');
+      expect(rejected.ok, isFalse);
+      expect(rejected.conditionsNotMet, isTrue);
+      expect(ObdParser.parseClearMode04Result('NO DATA').ok, isFalse);
+      expect(ObdParser.parseClearMode04Result('TIMEOUT').ok, isFalse);
+    });
   });
 }

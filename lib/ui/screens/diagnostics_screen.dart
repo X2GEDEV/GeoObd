@@ -516,19 +516,12 @@ class _DiagnosticsScreenState extends State<DiagnosticsScreen> {
     );
 
     if (confirmed == true && context.mounted) {
-      final ok = await obd.clearModuleDtcs(_module);
+      final res = await obd.clearModuleDtcs(_module);
       if (context.mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
-            content: Text(
-              ok
-                  ? (isKa
-                      ? '${_module.label(true)} შეცდომები წარმატებით წაიშალა!'
-                      : '${_module.label(false)} codes cleared successfully!')
-                  : (isKa
-                      ? 'წაშლა ვერ მოხერხდა — შეამოწმეთ მარკის პროფილი ან ადაპტერი'
-                      : 'Clear failed — check brand profile or adapter support'),
-            ),
+            duration: const Duration(seconds: 5),
+            content: Text(res.message),
           ),
         );
       }
@@ -693,14 +686,35 @@ class _GeoDtcCard extends StatelessWidget {
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    Text(
-                      dtc.code,
-                      style: TextStyle(
-                        fontSize: 16,
-                        fontWeight: FontWeight.w800,
-                        color: barColor,
-                        fontFeatures: const [FontFeature.tabularFigures()],
-                      ),
+                    Row(
+                      children: [
+                        Text(
+                          dtc.code,
+                          style: TextStyle(
+                            fontSize: 16,
+                            fontWeight: FontWeight.w800,
+                            color: barColor,
+                            fontFeatures: const [FontFeature.tabularFigures()],
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        Container(
+                          padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+                          decoration: BoxDecoration(
+                            color: AppColors.bgSurface,
+                            borderRadius: BorderRadius.circular(7),
+                            border: Border.all(color: AppColors.borderSubtle),
+                          ),
+                          child: Text(
+                            dtc.typeLabel(isKa),
+                            style: const TextStyle(
+                              fontSize: 10,
+                              fontWeight: FontWeight.w600,
+                              color: AppColors.textSecondary,
+                            ),
+                          ),
+                        ),
+                      ],
                     ),
                     const SizedBox(height: 4),
                     Text(

@@ -656,19 +656,68 @@ class ObdProvider extends ChangeNotifier {
     }
   }
 
-  Future<bool> clearDtcs() async {
-    if (!isConnected || _controller == null) return false;
+  Future<({bool ok, String message})> clearDtcs() async {
+    if (!isConnected || _controller == null) {
+      return (ok: false, message: isKa ? 'OBD2 არ არის დაკავშირებული' : 'OBD2 not connected');
+    }
     _pollingPaused = true;
     notifyListeners();
     try {
-      await Future<void>.delayed(const Duration(milliseconds: 120));
-      final ok = await _controller!.clearDtcs();
-      if (ok) {
-        _dtcs = [];
-        _freezeFrame = {};
-        _vehicleInfo = _vehicleInfo.copyWith(milOn: false, dtcCountFromMil: 0);
+      // Wait for any in-flight PID read to finish cleanly on the serial bus
+      await Future<void>.delayed(const Duration(milliseconds: 350));
+      final res = await _controller!.clearDtcs();
+      if (!res.ok) {
+        if (res.conditionsNotMet) {
+          return (
+            ok: false,
+            message: isKa
+                ? 'ECU-მ უარყო წაშლა (7F 04 22): ჩააქრეთ ძრავა და დატოვეთ მხოლოდ ზამოკი ჩართული (Ignition ON, Engine OFF)!'
+                : 'ECU rejected clear (7F 04 22): Turn engine OFF with Ignition ON and try again!',
+          );
+        }
+        return (
+          ok: false,
+          message: isKa
+              ? 'წაშლა ვერ დადასტურდა ECU-დან (პასუხი: ${res.rawResponse.trim()}). სცადეთ ჩამქრალ ძრავზე ჩართული ზამოკით.'
+              : 'ECU did not confirm clear (raw: ${res.rawResponse.trim()}). Try Ignition ON, Engine OFF.',
+        );
       }
-      return ok;
+
+      // Wait briefly and re-verify real ECU state so UI never lies about uncleared/permanent faults
+      await Future<void>.delayed(const Duration(milliseconds: 650));
+      final remaining = await _controller!.scanAllDtcs();
+      _dtcs = remaining;
+      final readiness = await _controller!.readReadiness();
+      if (readiness != null) {
+        _readinessMonitors = readiness.monitors;
+        _vehicleInfo = _vehicleInfo.copyWith(
+          milOn: readiness.milOn,
+          dtcCountFromMil: readiness.dtcCount,
+        );
+      } else {
+        _vehicleInfo = _vehicleInfo.copyWith(milOn: false, dtcCountFromMil: remaining.length);
+      }
+      if (remaining.isEmpty) {
+        _freezeFrame = {};
+        return (
+          ok: true,
+          message: isKa
+              ? 'შეცდომები წარმატებით წაიშალა (ECU დადასტურება: 44)!'
+              : 'Trouble codes cleared and verified (ECU confirmed: 44)!',
+        );
+      }
+
+      final allPermanent = remaining.every((d) => d.type == DtcType.permanent);
+      return (
+        ok: true,
+        message: allPermanent
+            ? (isKa
+                ? 'წაშლა შესრულდა, მაგრამ დარჩა მუდმივი (Mode 0A) კოდი — ის თავისით ქრება რემონტის შემდეგ სიარულით.'
+                : 'Clear succeeded, but Permanent (Mode 0A) code(s) remain until drive cycles complete.')
+            : (isKa
+                ? 'ECU-მ წაშალა კოდები, მაგრამ ${remaining.length} აქტიური გაუმართაობა მყისიერად ხელახლა დაფიქსირდა.'
+                : 'ECU accepted clear, but ${remaining.length} active fault(s) immediately returned.'),
+      );
     } finally {
       _pollingPaused = false;
       notifyListeners();
@@ -725,13 +774,15 @@ class ObdProvider extends ChangeNotifier {
   }
 
   /// Clears ABS/ESP or Airbag/SRS trouble codes via UDS 14 FF FF FF.
-  Future<bool> clearModuleDtcs(DiagnosticModule module) async {
+  Future<({bool ok, String message})> clearModuleDtcs(DiagnosticModule module) async {
     if (module == DiagnosticModule.engine) return clearDtcs();
-    if (!isConnected || _controller == null) return false;
+    if (!isConnected || _controller == null) {
+      return (ok: false, message: isKa ? 'OBD2 არ არის დაკავშირებული' : 'OBD2 not connected');
+    }
     _pollingPaused = true;
     notifyListeners();
     try {
-      await Future<void>.delayed(const Duration(milliseconds: 140));
+      await Future<void>.delayed(const Duration(milliseconds: 300));
       final preferred =
           module == DiagnosticModule.abs ? _absRespondedHeader : _airbagRespondedHeader;
       final res = await _controller!.clearUdsModuleDtcs(
@@ -740,13 +791,30 @@ class ObdProvider extends ChangeNotifier {
         preferredHeader: preferred,
       );
       if (res.success) {
+        await Future<void>.delayed(const Duration(milliseconds: 500));
+        final recheck = await _controller!.scanUdsModuleDtcs(module, _brandProfile);
         if (module == DiagnosticModule.abs) {
-          _absDtcs = [];
+          _absDtcs = recheck.codes;
         } else {
-          _airbagDtcs = [];
+          _airbagDtcs = recheck.codes;
         }
+        return (
+          ok: true,
+          message: recheck.codes.isEmpty
+              ? (isKa
+                  ? '${module.label(true)} შეცდომები წარმატებით წაიშალა!'
+                  : '${module.label(false)} codes cleared!')
+              : (isKa
+                  ? '${module.label(true)} განულდა, მაგრამ ${recheck.codes.length} აქტიური ხარვეზი ისევ დაბრუნდა.'
+                  : '${module.label(false)} cleared, but ${recheck.codes.length} active fault(s) returned.'),
+        );
       }
-      return res.success;
+      return (
+        ok: false,
+        message: isKa
+            ? 'წაშლა ვერ მოხერხდა — შეამოწმეთ მარკის პროფილი, ჩამქრალი ძრავა (ზამოკი ჩართული) ან ადაპტერი.'
+            : 'Clear failed — check brand profile, Ignition ON (Engine OFF), or adapter.',
+      );
     } finally {
       _pollingPaused = false;
       notifyListeners();
