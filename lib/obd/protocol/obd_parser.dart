@@ -150,9 +150,11 @@ class ObdParser {
     Set<String> outCodes, {
     required bool isCanIsoTp,
   }) {
-    // Strip optional 11-bit CAN header (e.g. 7E8 / 7E9) + PCI length byte if adapter left ATH1 on
     var hex = compactHex;
-    if (hex.startsWith('7E') && hex.length >= 6 && hex.substring(3).contains(modeHex)) {
+    // Strip optional 29-bit CAN header (e.g. 18DAF110 06 43...) or 11-bit CAN header (7E8 06 43...)
+    if (hex.startsWith('18DAF1') && hex.length >= 12) {
+      hex = hex.substring(8);
+    } else if (hex.startsWith('7E') && hex.length >= 6 && hex.substring(3).contains(modeHex)) {
       final afterHeader = hex.substring(3);
       final modePos = afterHeader.indexOf(modeHex);
       if (modePos == 0 || modePos == 2) {
@@ -172,9 +174,8 @@ class ObdParser {
     if (bytes.every((b) => b == 0x00)) return;
 
     // Detect CAN format (ISO 15765-4): first byte after 43/47/4A is exact DTC count N.
-    // Valid CAN count frame:
-    // - Count == 0 followed by zeros -> 0 DTCs
-    // - Count in 1..40 and available pairs >= count (on ISO-TP or odd-length single frame)
+    // Handles both exact odd-length frames (e.g. 43 01 03 00) AND even-length padded frames
+    // (e.g. 43 01 03 00 00 where trailing 00 is CAN padding).
     int offset = 0;
     int maxPairs = bytes.length ~/ 2;
 
@@ -185,8 +186,15 @@ class ObdParser {
         offset = 1;
         maxPairs = count;
       }
+    } else if (bytes.length >= 4 &&
+        bytes[0] >= 1 &&
+        bytes[0] <= 20 &&
+        bytes.last == 0x00 &&
+        (bytes.length - 2) == bytes[0] * 2) {
+      // Even-length CAN frame with 1 trailing zero padding byte (e.g. 43 01 04 20 00)
+      offset = 1;
+      maxPairs = bytes[0];
     } else if (bytes.length == 2 && bytes[0] == 0x00) {
-      // e.g. "43 00 00"
       return;
     }
 

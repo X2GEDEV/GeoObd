@@ -59,12 +59,16 @@ class ObdProvider extends ChangeNotifier {
   bool _chartPaused = false;
 
   // Vehicle Profile (auto-populated from OBD2 VIN or manually edited)
-  String _vehicleTitle = 'BMW 3 Series (F30)';
-  String _vehicleSubtitle = '2014 • 2.0L • ბენზინი';
+  String _vehicleTitle = 'Alfa Romeo Giulia';
+  String _vehicleSubtitle = '2017 • 2.0T • ბენზინი';
   VehicleBodyType _vehicleBodyType = VehicleBodyType.sedan;
   Uint8List? _customCarPhotoBytes;
   bool _isDecodingVin = false;
   DecodedVehicle? _lastDecodedVehicle;
+
+  // Auto-blacklisted PIDs that returned NO DATA/TIMEOUT twice (prevents Live Data lag/freeze!)
+  final Map<String, int> _pidFailureCounts = {};
+  final Set<String> _blacklistedPids = {};
 
   // Scan History
   final List<ScanHistoryEntry> _scanHistory = [];
@@ -348,6 +352,8 @@ class ObdProvider extends ChangeNotifier {
     _status = ObdConnectionStatus.connecting;
     _lastError = null;
     _activeDevice = device;
+    _pidFailureCounts.clear();
+    _blacklistedPids.clear();
     notifyListeners();
 
     try {
@@ -486,42 +492,40 @@ class ObdProvider extends ChangeNotifier {
       }
 
       try {
-        // 1. Always poll fast PIDs (RPM, Speed, MAP, Throttle)
+        // 1. Always poll core fast PIDs (RPM, Speed, MAP, Throttle) and update UI immediately!
         for (final pid in fastPids) {
           if (!_pollingActive || _pollingPaused) break;
           if (!_shouldQueryPid(pid.id)) continue;
-          final val = await _controller!.readPid(pid);
+          final val = await _pollSinglePid(pid);
+          if (val != null) {
+            _updateSensor(pid.id, val);
+            _computeDerivedMetrics();
+            _updateAccelerationTimer();
+            notifyListeners();
+          }
+        }
+
+        // 2. Medium PIDs: poll only 1 per cycle so gauges stay fluid and never freeze!
+        final activeMedium = mediumPids.where((p) => _shouldQueryPid(p.id)).toList();
+        if (activeMedium.isNotEmpty && !_pollingPaused) {
+          final pid = activeMedium[_pollCycle % activeMedium.length];
+          final val = await _pollSinglePid(pid);
+          if (val != null) {
+            _updateSensor(pid.id, val);
+            _computeDerivedMetrics();
+          }
+        }
+
+        // 3. Slow PIDs: poll 1 every 2nd cycle (coolant, voltage, oil, cat temp, etc.)
+        final activeSlow = slowPids.where((p) => _shouldQueryPid(p.id)).toList();
+        if (activeSlow.isNotEmpty && _pollCycle % 2 == 0 && !_pollingPaused) {
+          final pid = activeSlow[(_pollCycle ~/ 2) % activeSlow.length];
+          final val = await _pollSinglePid(pid);
           if (val != null) _updateSensor(pid.id, val);
         }
 
-        // 2. Medium PIDs (rotate 4 per 2nd cycle to keep gauges buttery smooth)
-        final activeMedium = mediumPids.where((p) => _shouldQueryPid(p.id)).toList();
-        if (activeMedium.isNotEmpty && _pollCycle % 2 == 0) {
-          final startIdx = ((_pollCycle ~/ 2) * 4) % activeMedium.length;
-          final count = activeMedium.length < 4 ? activeMedium.length : 4;
-          for (int offset = 0; offset < count; offset++) {
-            if (!_pollingActive || _pollingPaused) break;
-            final pid = activeMedium[(startIdx + offset) % activeMedium.length];
-            final val = await _controller!.readPid(pid);
-            if (val != null) _updateSensor(pid.id, val);
-          }
-        }
-
-        // 3. Slow PIDs (rotate 4 per 3rd cycle so all 70+ sensors stay fresh!)
-        final activeSlow = slowPids.where((p) => _shouldQueryPid(p.id)).toList();
-        if (activeSlow.isNotEmpty && _pollCycle % 3 == 0) {
-          final startIdx = ((_pollCycle ~/ 3) * 4) % activeSlow.length;
-          final count = activeSlow.length < 4 ? activeSlow.length : 4;
-          for (int offset = 0; offset < count; offset++) {
-            if (!_pollingActive || _pollingPaused) break;
-            final pid = activeSlow[(startIdx + offset) % activeSlow.length];
-            final val = await _controller!.readPid(pid);
-            if (val != null) _updateSensor(pid.id, val);
-          }
-        }
-
         // Fallback battery voltage via ELM327 ATRV if 0142 not supported
-        if (_pollCycle % 12 == 0 && !_shouldQueryPid('0142')) {
+        if (_pollCycle % 12 == 0 && !_shouldQueryPid('0142') && !_pollingPaused) {
           final v = await _controller!.readAdapterVoltage();
           if (v != null) {
             _updateSensor('0142', v);
@@ -534,15 +538,33 @@ class ObdProvider extends ChangeNotifier {
 
         _pollCycle++;
         notifyListeners();
-        await Future<void>.delayed(const Duration(milliseconds: 40));
+        await Future<void>.delayed(const Duration(milliseconds: 30));
       } catch (_) {
-        await Future<void>.delayed(const Duration(milliseconds: 250));
+        await Future<void>.delayed(const Duration(milliseconds: 200));
       }
     }
     _pollingActive = false;
   }
 
+  Future<double?> _pollSinglePid(ObdPidDefinition pid) async {
+    final val = await _controller!.readPid(pid);
+    if (val != null) {
+      _pidFailureCounts[pid.id] = 0;
+      return val;
+    }
+    // Auto-blacklist unsupported/non-responding PIDs after 2 misses so Live Data never stalls
+    if (pid.id != '010C' && pid.id != '010D') {
+      final misses = (_pidFailureCounts[pid.id] ?? 0) + 1;
+      _pidFailureCounts[pid.id] = misses;
+      if (misses >= 2) {
+        _blacklistedPids.add(pid.id);
+      }
+    }
+    return null;
+  }
+
   bool _shouldQueryPid(String pidId) {
+    if (_blacklistedPids.contains(pidId)) return false;
     // If ECU returned supported PIDs bitmask, respect it (always allow core 010C/010D/0105)
     if (_vehicleInfo.supportedPids.isEmpty) return true;
     if (pidId == '010C' || pidId == '010D' || pidId == '0105') return true;

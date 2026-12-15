@@ -228,6 +228,8 @@ class DemoObdTransport implements ObdTransport {
       return 'OK';
     }
     if (cmd.startsWith('ATCRA') ||
+        cmd.startsWith('ATCP') ||
+        cmd == 'ATD' ||
         cmd.startsWith('ATE') ||
         cmd.startsWith('ATL') ||
         cmd.startsWith('ATS') ||
@@ -237,10 +239,10 @@ class DemoObdTransport implements ObdTransport {
     }
     if (cmd == '1003') return '5003003201F4'; // UDS Extended Session OK
 
-    // UDS Service 19 02 (ReadDTCInformation) for ABS & Airbag modules
+    // UDS Service 19 02 (ReadDTCInformation) for ABS & Airbag modules (11-bit + 29-bit FCA)
     if (cmd.startsWith('1902')) {
-      const absHeaders = {'7B0', '760', '713', '7D1', '740', '7E4', '6F1'};
-      const airbagHeaders = {'780', '715', '7D2', '737', '752'};
+      const absHeaders = {'7B0', '760', '713', '7D1', '740', '7E4', '6F1', 'DA28F1', 'DA20F1'};
+      const airbagHeaders = {'780', '715', '7D2', '737', '752', 'DA58F1', 'DA60F1'};
       if (absHeaders.contains(_activeCanHeader)) {
         if (_absUdsDtcs.isEmpty) return '5902FF';
         return '5902FF${_absUdsDtcs.join()}';
@@ -254,8 +256,8 @@ class DemoObdTransport implements ObdTransport {
 
     // UDS Service 14 FF FF FF (ClearDiagnosticInformation) for ABS & Airbag modules
     if (cmd == '14FFFFFF') {
-      const absHeaders = {'7B0', '760', '713', '7D1', '740', '7E4', '6F1'};
-      const airbagHeaders = {'780', '715', '7D2', '737', '752'};
+      const absHeaders = {'7B0', '760', '713', '7D1', '740', '7E4', '6F1', 'DA28F1', 'DA20F1'};
+      const airbagHeaders = {'780', '715', '7D2', '737', '752', 'DA58F1', 'DA60F1'};
       if (absHeaders.contains(_activeCanHeader)) {
         _absUdsDtcs = [];
         return '54';

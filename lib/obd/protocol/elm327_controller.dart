@@ -35,6 +35,13 @@ class Elm327Controller {
   final List<TerminalEntry> terminalLog = [];
   int lastLatencyMs = 0;
 
+  /// Detected ELM327 protocol code from ATDPN (e.g. '6' = 11-bit CAN, '7' = 29-bit CAN).
+  String _protocolCode = '';
+  bool _headersModified = false;
+
+  bool get is29BitCan => _protocolCode.endsWith('7') || _protocolCode.endsWith('9');
+  bool get is11BitCan => _protocolCode.endsWith('6') || _protocolCode.endsWith('8');
+
   Elm327Controller(this.transport) {
     _incomingSub = transport.incomingData.listen(_onChunk);
   }
@@ -138,6 +145,9 @@ class Elm327Controller {
     await sendCommand('ATSP0', logToTerminal: true); // Auto protocol detect
 
     final protoResp = await sendCommand('ATDP', logToTerminal: true);
+    final protoNumResp = await sendCommand('ATDPN', logToTerminal: true);
+    _protocolCode = ObdParser.cleanLines(protoNumResp).join('').trim().toUpperCase();
+    _headersModified = false;
     final voltResp = await sendCommand('ATRV', logToTerminal: true);
 
     // Query supported Mode 01 PIDs bitmasks across all standard SAE J1979 banks (00..A0)
@@ -197,12 +207,12 @@ class Elm327Controller {
     );
   }
 
-  /// Reads and decodes a single Mode 01 PID.
+  /// Reads and decodes a single Mode 01 PID with snappy timeout so Live Data never freezes.
   Future<double?> readPid(ObdPidDefinition pid) async {
     if (pid.isDerived || pid.command.isEmpty || pid.decode == null) return null;
     final raw = await sendCommand(
       pid.command,
-      timeout: const Duration(milliseconds: 1200),
+      timeout: const Duration(milliseconds: 650),
     );
     if (raw == 'TIMEOUT' || ObdParser.isErrorResponse(raw)) return null;
 
@@ -226,9 +236,12 @@ class Elm327Controller {
   }
 
   /// Scans Stored (Mode 03), Pending (Mode 07), and Permanent (Mode 0A) DTCs.
-  /// Always ensures standard OBD-II headers (7DF) before querying and deduplicates codes.
+  /// If standard OBD-II returns empty on a CAN vehicle (e.g. Alfa Romeo / FCA 29-bit ECM),
+  /// also probes Engine ECU via UDS 19 02 so Check Engine faults are never missed!
   Future<List<DtcCode>> scanAllDtcs() async {
-    await _restoreStandardObdHeaders();
+    if (_headersModified) {
+      await _restoreStandardObdHeaders();
+    }
     final seen = <String>{};
     final results = <DtcCode>[];
 
@@ -250,6 +263,30 @@ class Elm327Controller {
     for (final code in ObdParser.parseDtcCodes(permRaw, responseModeByte: 0x4A)) {
       if (seen.add(code)) {
         results.add(DtcDatabase.lookup(code, DtcType.permanent));
+      }
+    }
+
+    // Fallback: some modern Euro-6 / FCA (Alfa Romeo Giulia) ECMs store manufacturer-level
+    // Check Engine codes under UDS Service 19 02 on physical Engine ECU (18DA10F1 or 7E0).
+    if (results.isEmpty && (is29BitCan || is11BitCan)) {
+      try {
+        _headersModified = true;
+        if (is29BitCan) {
+          await sendCommand('ATCP18', timeout: const Duration(milliseconds: 900));
+          await sendCommand('ATSHDA10F1', timeout: const Duration(milliseconds: 900), logToTerminal: true);
+          await sendCommand('ATCRA18DAF110', timeout: const Duration(milliseconds: 900));
+        } else {
+          await sendCommand('ATSH7E0', timeout: const Duration(milliseconds: 900), logToTerminal: true);
+          await sendCommand('ATCRA7E8', timeout: const Duration(milliseconds: 900));
+        }
+        final udsRaw = await sendCommand('19028F', timeout: const Duration(milliseconds: 2200), logToTerminal: true);
+        for (final code in ObdParser.parseUdsDtcs(udsRaw)) {
+          if (seen.add(code)) {
+            results.add(DtcDatabase.lookup(code, DtcType.stored));
+          }
+        }
+      } finally {
+        await _restoreStandardObdHeaders();
       }
     }
 
@@ -288,9 +325,11 @@ class Elm327Controller {
   }
 
   /// Clears stored DTCs and resets Check Engine Light (Mode 04).
-  /// Strictly verifies positive response 0x44; retries direct Engine ECU 7E0 if broadcast 7DF fails.
+  /// Works cleanly on BOTH 11-bit CAN (7DF / 7E0) and 29-bit CAN (18DB33F1 / 18DA10F1, e.g. Alfa Romeo).
   Future<({bool ok, bool conditionsNotMet, String rawResponse})> clearDtcs() async {
-    await _restoreStandardObdHeaders();
+    if (_headersModified) {
+      await _restoreStandardObdHeaders();
+    }
     final broadcastRaw = await sendCommand(
       '04',
       timeout: const Duration(seconds: 4),
@@ -301,29 +340,27 @@ class Elm327Controller {
       return (ok: res1.ok, conditionsNotMet: res1.conditionsNotMet, rawResponse: broadcastRaw);
     }
 
-    // Fallback: some ECUs ignore functional broadcast 7DF for Mode 04 and require physical 7E0
+    // Fallback: physical Engine ECU address (18DA10F1 on 29-bit CAN, 7E0 on 11-bit CAN)
     try {
-      final shResp = await sendCommand('ATSH7E0', timeout: const Duration(milliseconds: 1200));
-      if (!shResp.contains('?') && !shResp.toUpperCase().contains('ERROR')) {
-        final directRaw = await sendCommand(
-          '04',
-          timeout: const Duration(seconds: 4),
-          logToTerminal: true,
-        );
-        final res2 = ObdParser.parseClearMode04Result(directRaw);
-        if (res2.ok || res2.conditionsNotMet) {
-          return (ok: res2.ok, conditionsNotMet: res2.conditionsNotMet, rawResponse: directRaw);
-        }
+      _headersModified = true;
+      if (is29BitCan) {
+        await sendCommand('ATCP18', timeout: const Duration(milliseconds: 900));
+        await sendCommand('ATSHDA10F1', timeout: const Duration(milliseconds: 1000), logToTerminal: true);
+        await sendCommand('ATCRA18DAF110', timeout: const Duration(milliseconds: 900));
+      } else {
+        await sendCommand('ATSH7E0', timeout: const Duration(milliseconds: 1000), logToTerminal: true);
+        await sendCommand('ATCRA7E8', timeout: const Duration(milliseconds: 900));
+      }
 
-        // Secondary fallback: UDS ClearDiagnosticInformation (14 FF FF FF) on Engine ECU 7E0
-        final udsRaw = await sendCommand(
-          '14FFFFFF',
-          timeout: const Duration(seconds: 3),
-          logToTerminal: true,
-        );
-        if (ObdParser.isUdsClearSuccess(udsRaw)) {
-          return (ok: true, conditionsNotMet: false, rawResponse: udsRaw);
-        }
+      final directRaw = await sendCommand('04', timeout: const Duration(seconds: 4), logToTerminal: true);
+      final res2 = ObdParser.parseClearMode04Result(directRaw);
+      if (res2.ok || res2.conditionsNotMet) {
+        return (ok: res2.ok, conditionsNotMet: res2.conditionsNotMet, rawResponse: directRaw);
+      }
+
+      final udsRaw = await sendCommand('14FFFFFF', timeout: const Duration(seconds: 3), logToTerminal: true);
+      if (ObdParser.isUdsClearSuccess(udsRaw)) {
+        return (ok: true, conditionsNotMet: false, rawResponse: udsRaw);
       }
     } finally {
       await _restoreStandardObdHeaders();
@@ -337,42 +374,57 @@ class Elm327Controller {
     return ObdParser.parseVin(raw);
   }
 
-  /// Scans ABS/ESP or Airbag/SRS module DTCs over CAN UDS (Service 0x19 0x02).
-  /// Always restores standard OBD-II CAN headers (ATSH 7DF / ATCRA) on exit.
+  /// Scans ABS/ESP or Airbag/SRS module DTCs over 11-bit or 29-bit CAN UDS (Service 0x19 0x02).
+  /// Properly applies ATCP (CAN Priority) for 29-bit FCA/Alfa Romeo/Honda modules and restores
+  /// the vehicle's exact default OBD-II headers afterwards.
   Future<({List<DtcCode> codes, String? respondedHeader, bool adapterSupportsHeaders})>
       scanUdsModuleDtcs(
     DiagnosticModule module,
     VehicleBrandProfile brand,
   ) async {
-    final targets = UdsModuleProfiles.targetsFor(module, brand);
+    final targets = UdsModuleProfiles.targetsFor(
+      module,
+      brand,
+      is29BitVehicle: is29BitCan,
+    );
     final foundCodes = <String>{};
     String? activeHeader;
     bool supportsHeaders = true;
 
     try {
+      _headersModified = true;
       for (final target in targets) {
+        if (target.is29Bit && target.canPriority != null) {
+          await sendCommand(
+            'ATCP${target.canPriority}',
+            timeout: const Duration(milliseconds: 900),
+          );
+        }
         final shResp = await sendCommand(
           'ATSH${target.txHeader}',
-          timeout: const Duration(milliseconds: 1200),
+          timeout: const Duration(milliseconds: 1100),
           logToTerminal: true,
         );
         if (shResp.contains('?') || shResp.toUpperCase().contains('ERROR')) {
-          supportsHeaders = false;
-          break;
+          if (!target.is29Bit) {
+            supportsHeaders = false;
+            break;
+          }
+          continue;
         }
         if (target.rxFilter != null) {
           await sendCommand(
             'ATCRA${target.rxFilter}',
-            timeout: const Duration(milliseconds: 1000),
+            timeout: const Duration(milliseconds: 900),
           );
         } else {
-          await sendCommand('ATCRA', timeout: const Duration(milliseconds: 1000));
+          await sendCommand('ATCRA', timeout: const Duration(milliseconds: 900));
         }
 
         if (target.sessionCmd != null) {
           await sendCommand(
             target.sessionCmd!,
-            timeout: const Duration(milliseconds: 1200),
+            timeout: const Duration(milliseconds: 1100),
           );
         }
 
@@ -384,7 +436,9 @@ class Elm327Controller {
 
         final compact = raw.replaceAll(RegExp(r'[^0-9A-Fa-f]'), '').toUpperCase();
         if (compact.contains('5902')) {
-          activeHeader = target.txHeader;
+          activeHeader = target.is29Bit
+              ? '${target.canPriority ?? '18'}${target.txHeader}'
+              : target.txHeader;
           foundCodes.addAll(ObdParser.parseUdsDtcs(raw));
           if (brand != VehicleBrandProfile.autoScan || foundCodes.isNotEmpty) {
             break;
@@ -406,39 +460,50 @@ class Elm327Controller {
   }
 
   /// Clears ABS/ESP or Airbag/SRS trouble codes via UDS ClearDiagnosticInformation (14 FF FF FF).
-  /// Note: Clears soft/electrical faults; Airbag Crash Data stored in EEPROM cannot be cleared via OBD.
   Future<({bool success, String? respondedHeader})> clearUdsModuleDtcs(
     DiagnosticModule module,
     VehicleBrandProfile brand, {
     String? preferredHeader,
   }) async {
-    final targets = UdsModuleProfiles.targetsFor(module, brand);
+    final targets = UdsModuleProfiles.targetsFor(
+      module,
+      brand,
+      is29BitVehicle: is29BitCan,
+    );
     final ordered = <UdsTargetConfig>[
       if (preferredHeader != null)
-        ...targets.where((t) => t.txHeader == preferredHeader),
-      ...targets.where((t) => t.txHeader != preferredHeader),
+        ...targets.where((t) =>
+            t.txHeader == preferredHeader ||
+            '${t.canPriority ?? ''}${t.txHeader}' == preferredHeader),
+      ...targets.where((t) =>
+          t.txHeader != preferredHeader &&
+          '${t.canPriority ?? ''}${t.txHeader}' != preferredHeader),
     ];
 
     bool cleared = false;
     String? headerUsed;
 
     try {
+      _headersModified = true;
       for (final target in ordered) {
+        if (target.is29Bit && target.canPriority != null) {
+          await sendCommand('ATCP${target.canPriority}', timeout: const Duration(milliseconds: 900));
+        }
         final shResp = await sendCommand(
           'ATSH${target.txHeader}',
-          timeout: const Duration(milliseconds: 1200),
+          timeout: const Duration(milliseconds: 1100),
           logToTerminal: true,
         );
         if (shResp.contains('?') || shResp.toUpperCase().contains('ERROR')) {
-          break;
+          continue;
         }
         if (target.rxFilter != null) {
-          await sendCommand('ATCRA${target.rxFilter}', timeout: const Duration(milliseconds: 1000));
+          await sendCommand('ATCRA${target.rxFilter}', timeout: const Duration(milliseconds: 900));
         } else {
-          await sendCommand('ATCRA', timeout: const Duration(milliseconds: 1000));
+          await sendCommand('ATCRA', timeout: const Duration(milliseconds: 900));
         }
         if (target.sessionCmd != null) {
-          await sendCommand(target.sessionCmd!, timeout: const Duration(milliseconds: 1200));
+          await sendCommand(target.sessionCmd!, timeout: const Duration(milliseconds: 1100));
         }
 
         final raw = await sendCommand(
@@ -448,7 +513,9 @@ class Elm327Controller {
         );
         if (ObdParser.isUdsClearSuccess(raw)) {
           cleared = true;
-          headerUsed = target.txHeader;
+          headerUsed = target.is29Bit
+              ? '${target.canPriority ?? '18'}${target.txHeader}'
+              : target.txHeader;
           break;
         }
       }
@@ -459,10 +526,25 @@ class Elm327Controller {
     return (success: cleared, respondedHeader: headerUsed);
   }
 
+  /// Safely restores default OBD-II CAN headers without breaking 29-bit CAN vehicles (Alfa/FCA/Honda).
   Future<void> _restoreStandardObdHeaders() async {
     try {
-      await sendCommand('ATCRA', timeout: const Duration(milliseconds: 1000));
-      await sendCommand('ATSH7DF', timeout: const Duration(milliseconds: 1000));
+      await sendCommand('ATCRA', timeout: const Duration(milliseconds: 900));
+      if (is29BitCan) {
+        await sendCommand('ATCP18', timeout: const Duration(milliseconds: 900));
+        await sendCommand('ATSHDB33F1', timeout: const Duration(milliseconds: 900));
+      } else if (is11BitCan) {
+        await sendCommand('ATSH7DF', timeout: const Duration(milliseconds: 900));
+      } else {
+        // Non-CAN or unknown protocol: reset to ELM defaults and re-apply fast settings
+        await sendCommand('ATD', timeout: const Duration(milliseconds: 1200));
+        await sendCommand('ATE0', timeout: const Duration(milliseconds: 900));
+        await sendCommand('ATL0', timeout: const Duration(milliseconds: 900));
+        await sendCommand('ATS0', timeout: const Duration(milliseconds: 900));
+        await sendCommand('ATH0', timeout: const Duration(milliseconds: 900));
+        await sendCommand('ATSP0', timeout: const Duration(milliseconds: 900));
+      }
+      _headersModified = false;
     } catch (_) {}
   }
 

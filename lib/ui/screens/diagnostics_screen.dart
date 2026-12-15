@@ -197,10 +197,15 @@ class _DiagnosticsScreenState extends State<DiagnosticsScreen> {
                 padding: const EdgeInsets.fromLTRB(18, 2, 18, 20),
                 physics: const BouncingScrollPhysics(),
                 children: [
-                  // Hero Status Card
+                  // Hero Status Card (honestly shows amber warning if UDS module did not respond)
                   _StatusHeroBanner(
                     module: _module,
                     faultCount: faultCount,
+                    moduleUnreachable: _module != DiagnosticModule.engine &&
+                        obd.isConnected &&
+                        !obd.isScanningDtcs &&
+                        respondedHeader == null &&
+                        obd.udsNotice != null,
                     isScanning: obd.isScanningDtcs,
                     isConnected: obd.isConnected,
                     isKa: isKa,
@@ -532,6 +537,7 @@ class _DiagnosticsScreenState extends State<DiagnosticsScreen> {
 class _StatusHeroBanner extends StatelessWidget {
   final DiagnosticModule module;
   final int faultCount;
+  final bool moduleUnreachable;
   final bool isScanning;
   final bool isConnected;
   final bool isKa;
@@ -541,6 +547,7 @@ class _StatusHeroBanner extends StatelessWidget {
   const _StatusHeroBanner({
     required this.module,
     required this.faultCount,
+    this.moduleUnreachable = false,
     required this.isScanning,
     required this.isConnected,
     required this.isKa,
@@ -553,15 +560,19 @@ class _StatusHeroBanner extends StatelessWidget {
     final hasFaults = faultCount > 0;
     final bannerColor = !isConnected
         ? accent
-        : (hasFaults ? AppColors.statusError : AppColors.statusOk);
+        : (moduleUnreachable
+            ? AppColors.statusWarn
+            : (hasFaults ? AppColors.statusError : AppColors.statusOk));
 
     final iconData = !isConnected
         ? Icons.bluetooth_searching_rounded
-        : (hasFaults
-            ? (module == DiagnosticModule.airbag
-                ? Icons.airline_seat_recline_extra_rounded
-                : Icons.warning_amber_rounded)
-            : Icons.verified_rounded);
+        : (moduleUnreachable
+            ? Icons.link_off_rounded
+            : (hasFaults
+                ? (module == DiagnosticModule.airbag
+                    ? Icons.airline_seat_recline_extra_rounded
+                    : Icons.warning_amber_rounded)
+                : Icons.verified_rounded));
 
     return GestureDetector(
       onTap: onTapAction,
@@ -598,18 +609,24 @@ class _StatusHeroBanner extends StatelessWidget {
                   ? (isKa ? 'იკითხება ${module.label(true)}...' : 'Scanning ${module.label(false)}...')
                   : !isConnected
                       ? (isKa ? 'OBD2 არ არის დაკავშირებული' : 'Adapter Not Connected')
-                      : (hasFaults
+                      : moduleUnreachable
                           ? (isKa
-                              ? '${module.label(true)}: ნაპოვნია $faultCount შეცდომა'
-                              : '${module.label(false)}: $faultCount Faults Found')
-                          : (isKa
-                              ? '${module.label(true)}: შეცდომები არ მოიძებნა'
-                              : '${module.label(false)}: No Faults Found')),
+                              ? '${module.label(true)}: კავშირი ვერ დამყარდა'
+                              : '${module.label(false)}: Module Did Not Respond')
+                          : (hasFaults
+                              ? (isKa
+                                  ? '${module.label(true)}: ნაპოვნია $faultCount შეცდომა'
+                                  : '${module.label(false)}: $faultCount Faults Found')
+                              : (isKa
+                                  ? '${module.label(true)}: შეცდომები არ მოიძებნა'
+                                  : '${module.label(false)}: No Faults Found')),
               textAlign: TextAlign.center,
               style: TextStyle(
                 fontSize: 17.5,
                 fontWeight: FontWeight.w800,
-                color: hasFaults ? const Color(0xFFFF6B6B) : AppColors.textPrimary,
+                color: moduleUnreachable
+                    ? AppColors.statusWarn
+                    : (hasFaults ? const Color(0xFFFF6B6B) : AppColors.textPrimary),
               ),
             ),
             const SizedBox(height: 5),
@@ -618,13 +635,17 @@ class _StatusHeroBanner extends StatelessWidget {
                   ? (isKa
                       ? 'დააჭირეთ აქ ადაპტერზე დასაკავშირებლად'
                       : 'Tap here to connect your ELM327 adapter')
-                  : (hasFaults
+                  : moduleUnreachable
                       ? (isKa
-                          ? 'დააჭირეთ კოდს დეტალებისა და AI მექანიკოსის რჩევისთვის'
-                          : 'Tap any code for details and AI Mechanic advice')
-                      : (isKa
-                          ? 'სისტემა მწყობრშია — სკანირებისთვის დააჭირეთ აქ'
-                          : 'System healthy — tap here to re-scan')),
+                          ? 'აირჩიეთ მანქანის მარკა (მაგ: Alfa Romeo / Fiat / Jeep) და ხელახლა სცადეთ'
+                          : 'Select your car brand profile above and tap to retry')
+                      : (hasFaults
+                          ? (isKa
+                              ? 'დააჭირეთ კოდს დეტალებისა და AI მექანიკოსის რჩევისთვის'
+                              : 'Tap any code for details and AI Mechanic advice')
+                          : (isKa
+                              ? 'სისტემა მწყობრშია — სკანირებისთვის დააჭირეთ აქ'
+                              : 'System healthy — tap here to re-scan')),
               textAlign: TextAlign.center,
               style: const TextStyle(
                 fontSize: 12,

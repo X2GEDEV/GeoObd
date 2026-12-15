@@ -109,6 +109,11 @@ void main() {
       expect(ObdParser.parseDtcCodes('BUS BUSY\r\nBUFFER FULL', responseModeByte: 0x43), isEmpty);
       expect(ObdParser.parseDtcCodes('7F 03 11', responseModeByte: 0x43), isEmpty);
       expect(ObdParser.parseDtcCodes('7F 0A 11', responseModeByte: 0x4A), isEmpty);
+      // 29-bit CAN (Alfa Romeo / FCA) padded single-frame DTC response
+      expect(
+        ObdParser.parseDtcCodes('18DAF110 05 43 01 04 20 00', responseModeByte: 0x43),
+        contains('P0420'),
+      );
     });
 
     test('strictly validates Mode 04 clear responses', () {

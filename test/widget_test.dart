@@ -7,7 +7,7 @@ void main() {
     await tester.pumpWidget(const ApexObdApp());
     await tester.pump(const Duration(milliseconds: 300));
 
-    expect(find.text('BMW 3 Series (F30)'), findsOneWidget);
+    expect(find.text('Alfa Romeo Giulia'), findsOneWidget);
     expect(find.text('დიაგნოსტიკა'), findsOneWidget);
     expect(find.text('Live მონაცემები'), findsOneWidget);
     expect(find.text('AI მექანიკოსი'), findsOneWidget);
